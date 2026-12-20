@@ -1,0 +1,8 @@
+.pio/
+.vscode/
+*.bin
+*.elf
+secrets*
+
+__pycache__/
+*.pyc
