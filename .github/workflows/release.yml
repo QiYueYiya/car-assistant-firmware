@@ -1,0 +1,117 @@
+name: Release Firmware
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: firmware-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  MIN_APP_VERSION: '0.1.0'
+
+jobs:
+  release:
+    # 仅处理正式版本 tag（vX.Y.Z）；nightly 预发布 tag 含 '-' 会被跳过
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Stable release tag must match vMAJOR.MINOR.PATCH, got: ${TAG}"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          HEADER_VERSION="$(sed -n 's/^#define CONSOLE_APP_VERSION "\([^"]*\)".*/\1/p' include/app_config.h | head -n 1)"
+          if [[ -z "$HEADER_VERSION" || "$VERSION" != "$HEADER_VERSION" ]]; then
+            echo "::error::Tag version (${VERSION}) != CONSOLE_APP_VERSION (${HEADER_VERSION})"
+            exit 1
+          fi
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PlatformIO
+        run: pip install platformio==6.2.0
+
+      - name: Cache PlatformIO packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: platformio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+          restore-keys: |
+            platformio-${{ runner.os }}-
+
+      - name: Build firmware (esp32c3 and esp32s3)
+        run: pio run -e esp32c3 -e esp32s3
+
+      - name: Prepare signing key
+        shell: bash
+        env:
+          FIRMWARE_SIGNING_KEY: ${{ secrets.FIRMWARE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${FIRMWARE_SIGNING_KEY}" ]]; then
+            echo "::error::Missing repository secret FIRMWARE_SIGNING_KEY"
+            exit 1
+          fi
+          python3 -c 'import os; from pathlib import Path; key = os.environ["FIRMWARE_SIGNING_KEY"].replace("\r\n", "\n").replace("\r", "\n").strip(); Path(os.environ["RUNNER_TEMP"], "firmware-signing-key.pem").write_text(key + "\n", encoding="utf-8")'
+          chmod 600 "$RUNNER_TEMP/firmware-signing-key.pem"
+
+      - name: Generate changelog
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREV_TAG="$(git describe --tags --abbrev=0 --exclude '*-nightly.*' "${TAG}^" 2>/dev/null || true)"
+          if [[ -n "$PREV_TAG" ]]; then
+            git log --no-merges --pretty=format:'%s' "${PREV_TAG}..${TAG}" > "$RUNNER_TEMP/changelog.txt"
+          else
+            : > "$RUNNER_TEMP/changelog.txt"
+          fi
+          if [[ ! -s "$RUNNER_TEMP/changelog.txt" ]]; then
+            git log --no-merges --pretty=format:'%s' -n 30 "$TAG" > "$RUNNER_TEMP/changelog.txt"
+          fi
+          if [[ ! -s "$RUNNER_TEMP/changelog.txt" ]]; then
+            printf 'Release %s\n' "$VERSION" > "$RUNNER_TEMP/changelog.txt"
+          fi
+
+      - name: Package and sign firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/package_firmware.py \
+            --version "$VERSION" \
+            --signing-key "$RUNNER_TEMP/firmware-signing-key.pem" \
+            --changelog-file "$RUNNER_TEMP/changelog.txt" \
+            --output-dir dist \
+            --min-app-version "$MIN_APP_VERSION" \
+            --firmware "esp32c3=.pio/build/esp32c3/firmware.bin" \
+            --firmware "esp32s3=.pio/build/esp32s3/firmware.bin"
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" dist/* \
+            --title "car-assistant-firmware v${VERSION}" \
+            --notes-file "$RUNNER_TEMP/changelog.txt"

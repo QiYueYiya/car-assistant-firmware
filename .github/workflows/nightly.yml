@@ -1,0 +1,147 @@
+name: Nightly Firmware
+
+on:
+  schedule:
+    # 每天 UTC 00:00（北京时间 08:00）自动构建预发布版本
+    - cron: '0 0 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: firmware-nightly
+  cancel-in-progress: false
+
+env:
+  MIN_APP_VERSION: '0.1.0'
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.diff.outputs.should_build }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check for new commits since last nightly build
+        id: diff
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+          LAST_TAG="$(git tag --list 'v*-nightly.*' --sort=-v:refname | head -n 1 || true)"
+          if [[ -z "$LAST_TAG" ]]; then
+            echo "No previous nightly tag found; proceed with nightly build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          COUNT="$(git rev-list --count "${LAST_TAG}..HEAD")"
+          echo "Last nightly tag: ${LAST_TAG}"
+          echo "New commits since last nightly: ${COUNT}"
+          if [[ "$COUNT" -gt 0 ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No new commits since last nightly build; skipping nightly build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  nightly:
+    needs: check
+    if: ${{ needs.check.outputs.should_build == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve nightly version
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_VERSION="$(sed -n 's/^#define CONSOLE_APP_VERSION "\([^"]*\)".*/\1/p' include/app_config.h | head -n 1)"
+          if [[ -z "$BASE_VERSION" ]]; then
+            echo "::error::Cannot resolve CONSOLE_APP_VERSION from include/app_config.h"
+            exit 1
+          fi
+          DATE="$(date -u +%Y%m%d)"
+          VERSION="${BASE_VERSION}-nightly.${DATE}"
+          TAG="v${VERSION}"
+          echo "BASE_VERSION=${BASE_VERSION}" >> "$GITHUB_ENV"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "DATE=${DATE}" >> "$GITHUB_ENV"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PlatformIO
+        run: pip install platformio==6.2.0
+
+      - name: Cache PlatformIO packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: platformio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+          restore-keys: |
+            platformio-${{ runner.os }}-
+
+      - name: Build firmware (esp32c3 and esp32s3)
+        run: pio run -e esp32c3 -e esp32s3
+
+      - name: Prepare signing key
+        shell: bash
+        env:
+          FIRMWARE_SIGNING_KEY: ${{ secrets.FIRMWARE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${FIRMWARE_SIGNING_KEY}" ]]; then
+            echo "::error::Missing repository secret FIRMWARE_SIGNING_KEY"
+            exit 1
+          fi
+          python3 -c 'import os; from pathlib import Path; key = os.environ["FIRMWARE_SIGNING_KEY"].replace("\r\n", "\n").replace("\r", "\n").strip(); Path(os.environ["RUNNER_TEMP"], "firmware-signing-key.pem").write_text(key + "\n", encoding="utf-8")'
+          chmod 600 "$RUNNER_TEMP/firmware-signing-key.pem"
+
+      - name: Generate changelog
+        shell: bash
+        run: |
+          set -euo pipefail
+          git log --no-merges --pretty=format:'%s' -n 30 HEAD > "$RUNNER_TEMP/changelog.txt"
+          if [[ ! -s "$RUNNER_TEMP/changelog.txt" ]]; then
+            printf 'Nightly %s\n' "$DATE" > "$RUNNER_TEMP/changelog.txt"
+          fi
+
+      - name: Package and sign firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/package_firmware.py \
+            --version "$VERSION" \
+            --signing-key "$RUNNER_TEMP/firmware-signing-key.pem" \
+            --changelog-file "$RUNNER_TEMP/changelog.txt" \
+            --output-dir dist \
+            --min-app-version "$MIN_APP_VERSION" \
+            --firmware "esp32c3=.pio/build/esp32c3/firmware.bin" \
+            --firmware "esp32s3=.pio/build/esp32s3/firmware.bin"
+
+      - name: Publish nightly pre-release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release delete "$TAG" --yes --cleanup-tag
+          elif git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            git push origin ":refs/tags/$TAG"
+          fi
+          gh release create "$TAG" dist/* \
+            --target "$GITHUB_SHA" \
+            --prerelease \
+            --title "car-assistant-firmware nightly ${DATE}" \
+            --notes-file "$RUNNER_TEMP/changelog.txt"
