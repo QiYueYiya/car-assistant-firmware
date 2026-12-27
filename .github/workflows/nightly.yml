@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  MIN_APP_VERSION: '0.1.0'
+  MIN_APP_VERSION: '1.0.0'
 
 jobs:
   check:

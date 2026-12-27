@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""把 PlatformIO 构建产物打包为 APP OTA 约定的 Release 资产并签名。
+"""把 PlatformIO 构建产物打包为 APP OTA/USB 约定的 Release 资产并签名。
 
 产物（输出目录）：
-  car-assistant-firmware-v<version>-<board>.zip   # firmware.bin + manifest.json + manifest.sig
+  car-assistant-firmware-v<version>-<board>.zip
+    # firmware.bin + bootloader.bin + partitions.bin + manifest.json + manifest.sig
   SHA256SUMS.txt                                  # 所有 zip 的 sha256
+
+bootloader.bin 与 partitions.bin 默认取 firmware.bin 同目录的 PlatformIO 构建产物。
 """
 from __future__ import annotations
 
@@ -19,24 +22,24 @@ import zipfile
 from pathlib import Path
 from typing import NoReturn
 
-SCHEMA = 1
-PROJECT = "car-assistant"
-ZIP_PREFIX = "car-assistant-firmware"
-FIRMWARE_FILENAME = "firmware.bin"
-MANIFEST_FILENAME = "manifest.json"
-SIGNATURE_FILENAME = "manifest.sig"
-SHA256SUMS_FILENAME = "SHA256SUMS.txt"
-SUPPORTED_BOARDS = ("esp32c3", "esp32s3")
-EXPECTED_PUBLIC_KEY_HEX = "c84c257926d0289c5930105c654759e4d73e46aaf8be7ee9708c94f9d65fa135"
+CONTRACT_PATH = Path(__file__).resolve().parents[2] / "release_contract.json"
 ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
 
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_ZIP_BYTES = 8 * 1024 * 1024
-MAX_FIRMWARE_BYTES = 8 * 1024 * 1024
 MAX_CHANGELOG_LINES = 80
 MAX_CHANGELOG_CHARS = 4000
 
 SEMVER_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?$")
+
+
+def load_contract() -> dict:
+    try:
+        return json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        fail(f"缺少契约文件: {CONTRACT_PATH}")
+    except json.JSONDecodeError as error:
+        fail(f"契约文件格式无效: {error}")
 
 
 def fail(message: str) -> "NoReturn":
@@ -80,9 +83,11 @@ def sign_manifest_bytes(
     private_key: Path,
     tmp_dir: Path,
     openssl: str,
+    manifest_filename: str,
+    signature_filename: str,
 ) -> bytes:
-    manifest_file = tmp_dir / MANIFEST_FILENAME
-    signature_file = tmp_dir / SIGNATURE_FILENAME
+    manifest_file = tmp_dir / manifest_filename
+    signature_file = tmp_dir / signature_filename
     public_file = tmp_dir / "public.pem"
     manifest_file.write_bytes(manifest_bytes)
     if signature_file.exists():
@@ -142,10 +147,40 @@ def load_changelog(path: Path | None, fallback_version: str) -> list[str]:
     return lines
 
 
+def validate_esp_image(path: Path, label: str, board: str, contract: dict, max_size: int) -> bytes:
+    data = path.read_bytes()
+    if not data:
+        fail(f"{board} {label} 为空: {path}")
+    if len(data) > max_size:
+        fail(f"{board} {label} 超过大小限制 {max_size}: {path}")
+    if len(data) < 24 or data[0] != 0xE9:
+        fail(f"{board} {label} 不是有效的 ESP32 镜像: {path}")
+    chip_id = data[12] | (data[13] << 8)
+    expected_chip = int(contract["board_chip_ids"][board])
+    if chip_id != expected_chip:
+        fail(f"{board} {label} 芯片 ID 不匹配（期望 {expected_chip}，实际 {chip_id}）: {path}")
+    return data
+
+
+def validate_partition_table(path: Path, board: str, contract: dict) -> bytes:
+    data = path.read_bytes()
+    if not data:
+        fail(f"{board} 分区表为空: {path}")
+    max_size = int(contract["partition_table_max_size"])
+    if len(data) > max_size:
+        fail(f"{board} 分区表超过大小限制 {max_size}: {path}")
+    if len(data) < 32 or data[0] != 0xAA or data[1] != 0x50:
+        fail(f"{board} 分区表标头无效: {path}")
+    return data
+
+
 def build_package(
     *,
+    contract: dict,
     board: str,
     firmware_path: Path,
+    bootloader_path: Path,
+    partitions_path: Path,
     version: str,
     version_code: int,
     build_time: str,
@@ -156,21 +191,49 @@ def build_package(
     output_dir: Path,
     tmp_dir: Path,
 ) -> Path:
-    firmware = firmware_path.read_bytes()
-    if not firmware:
-        fail(f"{board} 固件为空: {firmware_path}")
-    if len(firmware) > MAX_FIRMWARE_BYTES:
-        fail(f"{board} 固件超过 8MB: {firmware_path}")
+    firmware_name = contract["firmware_filename"]
+    bootloader_name = contract["bootloader_filename"]
+    partitions_name = contract["partition_table_filename"]
+    manifest_name = contract["manifest_filename"]
+    signature_name = contract["signature_filename"]
+
+    firmware = validate_esp_image(
+        firmware_path,
+        firmware_name,
+        board,
+        contract,
+        int(contract["app_partition_size"]),
+    )
+    bootloader = validate_esp_image(
+        bootloader_path,
+        bootloader_name,
+        board,
+        contract,
+        int(contract["bootloader_max_size"]),
+    )
+    partitions = validate_partition_table(partitions_path, board, contract)
 
     manifest = {
-        "schema": SCHEMA,
-        "project": PROJECT,
+        "schema": contract["schema"],
+        "project": contract["project"],
         "board": board,
         "version": version,
         "version_code": version_code,
-        "filename": FIRMWARE_FILENAME,
+        "filename": firmware_name,
         "size": len(firmware),
         "sha256": hashlib.sha256(firmware).hexdigest(),
+        "bootloader": {
+            "filename": bootloader_name,
+            "offset": int(contract["bootloader_offset"]),
+            "size": len(bootloader),
+            "sha256": hashlib.sha256(bootloader).hexdigest(),
+        },
+        "partition_table": {
+            "filename": partitions_name,
+            "offset": int(contract["partition_table_offset"]),
+            "size": len(partitions),
+            "sha256": hashlib.sha256(partitions).hexdigest(),
+        },
         "build_time": build_time,
         "min_app_version": min_app_version,
         "changelog": changelog,
@@ -178,30 +241,37 @@ def build_package(
     manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     if len(manifest_bytes) > MAX_MANIFEST_BYTES:
         fail(f"{board} manifest.json 超过 64KB")
-    signature = sign_manifest_bytes(manifest_bytes, private_key, tmp_dir, openssl)
+    signature = sign_manifest_bytes(
+        manifest_bytes, private_key, tmp_dir, openssl, manifest_name, signature_name
+    )
 
-    zip_name = f"{ZIP_PREFIX}-v{version}-{board}.zip"
+    zip_name = f"{contract['zip_prefix']}-v{version}-{board}.zip"
     zip_path = output_dir / zip_name
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-        archive.writestr(FIRMWARE_FILENAME, firmware)
-        archive.writestr(MANIFEST_FILENAME, manifest_bytes)
-        archive.writestr(SIGNATURE_FILENAME, signature)
+        archive.writestr(firmware_name, firmware)
+        archive.writestr(bootloader_name, bootloader)
+        archive.writestr(partitions_name, partitions)
+        archive.writestr(manifest_name, manifest_bytes)
+        archive.writestr(signature_name, signature)
     zip_size = zip_path.stat().st_size
     if zip_size > MAX_ZIP_BYTES:
         fail(f"{zip_name} 超过 8MB")
 
     # 重新读取 zip 做结构与内容自检。
+    expected_entries = [firmware_name, bootloader_name, partitions_name, manifest_name, signature_name]
     with zipfile.ZipFile(zip_path, "r") as archive:
-        if sorted(archive.namelist()) != sorted(
-            [FIRMWARE_FILENAME, MANIFEST_FILENAME, SIGNATURE_FILENAME]
-        ):
+        if sorted(archive.namelist()) != sorted(expected_entries):
             fail(f"{zip_name} 条目不符合约定")
-        if archive.read(MANIFEST_FILENAME) != manifest_bytes:
-            fail(f"{zip_name} 中 manifest.json 不一致")
-        if archive.read(SIGNATURE_FILENAME) != signature:
-            fail(f"{zip_name} 中 manifest.sig 不一致")
-        if archive.read(FIRMWARE_FILENAME) != firmware:
-            fail(f"{zip_name} 中 firmware.bin 不一致")
+        if archive.read(manifest_name) != manifest_bytes:
+            fail(f"{zip_name} 中 {manifest_name} 不一致")
+        if archive.read(signature_name) != signature:
+            fail(f"{zip_name} 中 {signature_name} 不一致")
+        if archive.read(firmware_name) != firmware:
+            fail(f"{zip_name} 中 {firmware_name} 不一致")
+        if archive.read(bootloader_name) != bootloader:
+            fail(f"{zip_name} 中 {bootloader_name} 不一致")
+        if archive.read(partitions_name) != partitions:
+            fail(f"{zip_name} 中 {partitions_name} 不一致")
     return zip_path
 
 
@@ -211,17 +281,19 @@ def main() -> None:
     parser.add_argument("--signing-key", required=True, type=Path, help="Ed25519 私钥 PEM 路径")
     parser.add_argument("--output-dir", required=True, type=Path, help="发布产物输出目录")
     parser.add_argument("--changelog-file", type=Path, default=None, help="更新日志文本文件（每行一条）")
-    parser.add_argument("--min-app-version", default="0.1.0", help="APP 最低兼容版本，默认 0.1.0")
+    parser.add_argument("--min-app-version", default="1.0.0", help="APP 最低版本，默认 1.0.0")
     parser.add_argument(
         "--firmware",
         action="append",
         required=True,
         metavar="BOARD=PATH",
-        help="板型与固件路径，可重复传入，必须同时包含 esp32c3 与 esp32s3",
+        help="板型与 firmware.bin 路径，可重复传入，必须同时包含所有支持板型；bootloader.bin 与 partitions.bin 取同目录",
     )
     parser.add_argument("--openssl", default="openssl", help="openssl 可执行文件")
     args = parser.parse_args()
 
+    contract = load_contract()
+    boards = list(contract["boards"])
     version, version_code = parse_version(args.version)
     min_version, _ = parse_version(args.min_app_version)
     if not re.fullmatch(r"\d+\.\d+\.\d+", min_version):
@@ -233,19 +305,20 @@ def main() -> None:
             fail(f"--firmware 需要 BOARD=PATH 格式: {item!r}")
         board, raw_path = item.split("=", 1)
         board = board.strip().lower()
-        if board not in SUPPORTED_BOARDS:
+        if board not in boards:
             fail(f"不支持的板型: {board}")
         if board in firmwares:
             fail(f"重复的板型: {board}")
         firmwares[board] = Path(raw_path)
-    if set(firmwares.keys()) != set(SUPPORTED_BOARDS):
-        fail(f"必须同时提供板型: {', '.join(SUPPORTED_BOARDS)}")
+    if set(firmwares.keys()) != set(boards):
+        fail(f"必须同时提供板型: {', '.join(boards)}")
 
     if not args.signing_key.is_file():
         fail(f"签名私钥不存在: {args.signing_key}")
     actual_public_key = public_key_hex_from_private(args.signing_key, args.openssl)
-    if actual_public_key != EXPECTED_PUBLIC_KEY_HEX:
-        fail("签名私钥与 APP 内置公钥不匹配（期望 c84c2579...65fa135）")
+    expected_public_key = str(contract["signing_public_key_hex"]).lower()
+    if actual_public_key != expected_public_key:
+        fail(f"签名私钥与 APP 内置公钥不匹配（期望 {expected_public_key[:8]}...{expected_public_key[-8:]}）")
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     changelog = load_changelog(args.changelog_file, version)
@@ -254,10 +327,15 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="fw-package-") as tmp:
         tmp_dir = Path(tmp)
-        for board in SUPPORTED_BOARDS:
+        for board in boards:
+            firmware_path = firmwares[board]
+            build_dir = firmware_path.parent
             zip_path = build_package(
+                contract=contract,
                 board=board,
-                firmware_path=firmwares[board],
+                firmware_path=firmware_path,
+                bootloader_path=build_dir / contract["bootloader_filename"],
+                partitions_path=build_dir / contract["partition_table_filename"],
                 version=version,
                 version_code=version_code,
                 build_time=build_time,
@@ -272,9 +350,12 @@ def main() -> None:
             checksums.append(f"{digest}  {zip_path.name}")
             print(f"[package_firmware] {zip_path.name} size={zip_path.stat().st_size} sha256={digest}")
 
-    sums_path = args.output_dir / SHA256SUMS_FILENAME
+    sums_path = args.output_dir / contract["sha256sums_filename"]
     sums_path.write_text("\n".join(checksums) + "\n", encoding="utf-8")
-    print(f"[package_firmware] version={version} version_code={version_code} key_id={hashlib.sha256(bytes.fromhex(actual_public_key)).hexdigest()[:16]} wrote {sums_path.name}")
+    print(
+        f"[package_firmware] version={version} version_code={version_code} "
+        f"key_id={hashlib.sha256(bytes.fromhex(actual_public_key)).hexdigest()[:16]} wrote {sums_path.name}"
+    )
 
 
 if __name__ == "__main__":

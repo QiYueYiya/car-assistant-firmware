@@ -267,6 +267,10 @@ uint8_t OtaManager::abort(uint16_t handle, uint32_t sessionId, int64_t now, cons
   if (state_ == Idle) {
     return BleProtocol::kOk;
   }
+  if (state_ == Finished && rebootAtMs_ > 0) {
+    if (why != nullptr) *why = "reboot_pending";
+    return BleProtocol::kNotReady;
+  }
   uint8_t status = BleProtocol::kOk;
   if (handle_ != handle) {
     if (why != nullptr) *why = "wrong_connection";
@@ -348,6 +352,10 @@ void OtaManager::reportError(const char* reason, int64_t now)
 void OtaManager::onDisconnect(uint16_t handle, int64_t now)
 {
   (void)now;
+  if (state_ == Finished && rebootAtMs_ > 0) {
+    // ota.apply 已受理，重启即将执行；链路断开不得回滚启动分区或取消重启
+    return;
+  }
   if (state_ != Idle && handle_ == handle) {
     abortSession("disconnected", OtaEventKind::Aborted);
   }

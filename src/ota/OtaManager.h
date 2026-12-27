@@ -35,7 +35,8 @@ class OtaManager {
 public:
   static constexpr uint32_t kWindowBytes = 8192;
   static constexpr uint32_t kDataTimeoutMs = 10000;
-  static constexpr uint32_t kRebootDelayMs = 300;
+  // 预留足够时间把 ota.apply 响应经 BLE 送达，避免设备先重启导致 APP 误判失败
+  static constexpr uint32_t kRebootDelayMs = 1000;
   static constexpr size_t kEventQueueDepth = 12;
 
   enum State : uint8_t {

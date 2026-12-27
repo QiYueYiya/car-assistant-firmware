@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "project": "car-assistant",
+  "zip_prefix": "car-assistant-firmware",
+  "firmware_filename": "firmware.bin",
+  "bootloader_filename": "bootloader.bin",
+  "partition_table_filename": "partitions.bin",
+  "manifest_filename": "manifest.json",
+  "sha256sums_filename": "SHA256SUMS.txt",
+  "boards": [
+    "esp32c3",
+    "esp32s3"
+  ],
+  "board_envs": {
+    "esp32c3": "esp32c3",
+    "esp32s3": "esp32s3"
+  },
+  "board_chip_ids": {
+    "esp32c3": 5,
+    "esp32s3": 9
+  },
+  "bootloader_offset": 0,
+  "bootloader_max_size": 32768,
+  "partition_table_offset": 32768,
+  "partition_table_max_size": 4096,
+  "otadata_offset": 57344,
+  "otadata_size": 8192,
+  "app_offset": 65536,
+  "app_partition_size": 1966080,
+  "flash_mode": "dio",
+  "flash_freq": "80m",
+  "flash_size": "4MB",
+  "signature_filename": "manifest.sig",
+  "signature_algorithm": "ed25519",
+  "signing_key_id": "1b4ed6b04e7e18a4",
+  "signing_public_key_hex": "c84c257926d0289c5930105c654759e4d73e46aaf8be7ee9708c94f9d65fa135"
+}

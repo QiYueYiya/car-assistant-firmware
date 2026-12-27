@@ -127,7 +127,7 @@ void AppContext::handleLine(const char* line)
     console_.printf("ERR busy reason=confirm_busy command=%s\r\n", argv[0]);
     return;
   }
-  if (ota_.active() && !consoleAllowedDuringOta(argc, argv)) {
+  if (remote_.otaLocked() && !consoleAllowedDuringOta(argc, argv)) {
     console_.printf("ERR busy reason=ota_busy command=%s\r\n", argv[0]);
     return;
   }
@@ -379,7 +379,7 @@ void AppContext::loop()
   const int64_t now = monoMs();
   remote_.poll(now);
   const bool scanPaused = phone_.pairingWindowActive() || phone_.confirmationPending() || control_.busy() ||
-                          proximity_.inFlight() || ota_.active();
+                          proximity_.inFlight() || remote_.otaLocked();
   scanner_.poll(now, scanPaused);
   proximity_.poll();
   flushEvents();

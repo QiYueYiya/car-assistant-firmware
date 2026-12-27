@@ -30,13 +30,11 @@ public:
   enum EventOpcode : uint16_t {
     kEventControlResult = 0x8001,
     kEventControlLockState = 0x8002,
-    kEventPhone = 0x8003,
     kEventAuto = 0x8004,
     kEventLog = 0x8005,
   };
 
   enum OtaEventOpcode : uint16_t {
-    // 0x8101 保留（原 BOOT 二次确认事件已移除，OTA 直接开始接收）
     kOtaEventStarted = 0x8102,
     kOtaEventProgress = 0x8103,
     kOtaEventDone = 0x8104,
@@ -56,28 +54,20 @@ public:
     kOpControlAc = 0x0203,
     kOpControlPowerOff = 0x0204,
     kOpControlCloseWindows = 0x0205,
-    kOpControlCancel = 0x0206,
-    kOpControlLockState = 0x0207,
     kOpControlGetResult = 0x0208,
     kOpControlOpenTrunk = 0x0209,
     kOpControlSetStay = 0x020A,
 
-    kOpKeyGetStatus = 0x0301,
     kOpKeySetLegacy = 0x0302,
     kOpKeySetDk = 0x0303,
-    kOpKeySetFamily = 0x0304,
     kOpKeyClear = 0x0305,
 
     kOpBleGetStatus = 0x0401,
     kOpBlePairStart = 0x0402,
     kOpBlePairStop = 0x0403,
-    kOpBleBondList = 0x0404,
-    kOpBleBondRemove = 0x0405,
 
     kOpAutoGetConfig = 0x0501,
     kOpAutoSetConfig = 0x0502,
-    kOpAutoReset = 0x0503,
-    kOpAutoGetStatus = 0x0504,
 
     kOpLogSetLevel = 0x0601,
     kOpLogStream = 0x0602,
@@ -130,8 +120,21 @@ public:
   bool takeRebootDue();
   size_t droppedLogEvents() const { return droppedLogEvents_; }
   bool otaActive() const { return d_.ota != nullptr && d_.ota->active(); }
+  bool otaPending() const { return pendingOta_.active; }
+  bool otaLocked() const { return pendingOta_.active || otaActive(); }
 
 private:
+  // OTA 启动排队：控车尚未释放时保存请求，空闲后由主循环自动启动
+  struct PendingOta {
+    bool active = false;
+    uint16_t handle = 0;
+    uint32_t size = 0;
+    uint32_t chunkMax = 0;
+    uint8_t sha256[32] = {};
+    int64_t createdAtMs = 0;
+    int64_t deadlineMs = 0;
+  };
+
   struct ReassemblyState {
     BleProtocol::Reassembler reasm;
     uint16_t handle = 0;
@@ -142,6 +145,9 @@ private:
 
   bool authorize(uint16_t handle) const;
   void syncOtaBusy();
+  void clearPendingOta();
+  void pollPendingOta(int64_t now_ms);
+  void queueOtaEventWithReason(uint16_t opcode, uint32_t sessionId, uint32_t size, const char* reason);
   void logRejected(const char* what, uint16_t handle);
   void audit(const char* action, uint16_t handle, const char* result);
 
@@ -183,7 +189,6 @@ private:
   void appendKeyStatus(TlvWriter& w);
   void appendBleStatus(TlvWriter& w, int64_t now);
   void appendAutoConfig(TlvWriter& w, const AutoConfig& cfg);
-  void appendAutoStatus(TlvWriter& w, int64_t now);
   void appendOtaInfo(TlvWriter& w);
   void appendAccept(TlvWriter& w, BydAccept accept);
 
@@ -200,6 +205,7 @@ private:
   OtaGattService::DataFrame otaDataScratch_;
   BleProtocol::TlvReader tlvScratch_;
 
+  PendingOta pendingOta_;
   int64_t rebootAtMs_ = 0;
   bool rebootDue_ = false;
 

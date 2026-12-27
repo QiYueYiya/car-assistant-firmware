@@ -29,6 +29,9 @@
 // 启动后等待 USB 枚举再输出横幅
 #define CONSOLE_BOOT_DELAY_MS 100
 
+// OTA 启动时控车仍占用会话，排队等待其释放的最长时间（ms）；超时上报 pending_timeout
+#define CONSOLE_OTA_PENDING_TIMEOUT_MS 20000u
+
 // 控制事件环形队列容量
 #define CONSOLE_EVENT_QUEUE_DEPTH 8
 

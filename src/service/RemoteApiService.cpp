@@ -142,8 +142,88 @@ bool RemoteApiService::authorize(uint16_t handle) const
 void RemoteApiService::syncOtaBusy()
 {
   if (d_.phone != nullptr && d_.ota != nullptr) {
-    d_.phone->setOtaBusy(d_.ota->active());
+    d_.phone->setOtaBusy(otaLocked());
   }
+}
+
+void RemoteApiService::clearPendingOta()
+{
+  pendingOta_ = PendingOta();
+}
+
+void RemoteApiService::queueOtaEventWithReason(uint16_t opcode, uint32_t sessionId, uint32_t size,
+                                               const char* reason)
+{
+  if (d_.otaGatt == nullptr) {
+    return;
+  }
+  uint8_t buf[96] = {};
+  TlvWriter w(buf, sizeof(buf));
+  w.addU32(0x01, sessionId);
+  if (size > 0) {
+    w.addU32(0x02, size);
+  }
+  if (reason != nullptr && reason[0] != '\0') {
+    w.addString(0x09, reason);
+  }
+  if (w.ok()) {
+    d_.otaGatt->queueEvent(opcode, w.data(), w.size(), false);
+  }
+}
+
+void RemoteApiService::pollPendingOta(int64_t now_ms)
+{
+  if (!pendingOta_.active) {
+    return;
+  }
+  if (d_.ota == nullptr || !authorize(pendingOta_.handle)) {
+    clearPendingOta();
+    syncOtaBusy();
+    return;
+  }
+  if (d_.ota->active()) {
+    clearPendingOta();
+    syncOtaBusy();
+    return;
+  }
+  if (now_ms >= pendingOta_.deadlineMs) {
+    const uint16_t handle = pendingOta_.handle;
+    const uint32_t size = pendingOta_.size;
+    clearPendingOta();
+    syncOtaBusy();
+    audit("ota.start.queue", handle, "timeout");
+    queueOtaEventWithReason(kOtaEventError, 0, size, "pending_timeout");
+    return;
+  }
+  const bool controlBusy = d_.control != nullptr && d_.control->busy();
+  const bool pairBusy = d_.phone != nullptr && d_.phone->pairingWindowActive();
+  const bool pairConfirm = d_.phone != nullptr && d_.phone->confirmationPending();
+  if (controlBusy || pairBusy || pairConfirm) {
+    return;
+  }
+  const PendingOta req = pendingOta_;
+  const char* why = nullptr;
+  const uint8_t status =
+      d_.ota->start(req.handle, req.size, req.sha256, req.chunkMax, now_ms, false, false, false, &why);
+  if (status != BleProtocol::kOk) {
+    // backend.begin 失败时 OtaManager 已产生 Error 事件，其他异常补发错误事件
+    if (why == nullptr || strcmp(why, "flash_begin_failed") != 0) {
+      queueOtaEventWithReason(kOtaEventError, 0, req.size, why != nullptr ? why : "ota_start_failed");
+    }
+    clearPendingOta();
+    syncOtaBusy();
+    if (d_.otaGatt != nullptr) {
+      d_.otaGatt->clearData();
+    }
+    audit("ota.start.queue", req.handle, "failed");
+    return;
+  }
+  clearPendingOta();
+  if (d_.otaGatt != nullptr) {
+    d_.otaGatt->clearData();
+  }
+  syncOtaBusy();
+  audit("ota.start.queue", req.handle, "started");
 }
 
 void RemoteApiService::logRejected(const char* what, uint16_t handle)
@@ -182,6 +262,7 @@ void RemoteApiService::begin()
     logStreamLevel_ = static_cast<uint8_t>(d_.logger->level());
     d_.logger->setEventSink(this, &RemoteApiService::logSinkThunk);
   }
+  clearPendingOta();
   syncOtaBusy();
 }
 
@@ -223,6 +304,7 @@ void RemoteApiService::poll(int64_t now)
     }
     syncOtaBusy();
   }
+  pollPendingOta(now);
   if (rebootAtMs_ > 0 && now >= rebootAtMs_) {
     rebootAtMs_ = 0;
     rebootDue_ = true;
@@ -388,7 +470,7 @@ uint8_t RemoteApiService::dispatch(bool otaChannel, uint16_t handle, uint16_t se
       reason = "wrong_channel";
       return BleProtocol::kUnsupported;
     }
-    if (d_.ota != nullptr && d_.ota->active()) {
+    if (otaLocked()) {
       switch (opcode) {
         case kOpSystemReboot:
         case kOpSystemFactoryReset:
@@ -399,22 +481,16 @@ uint8_t RemoteApiService::dispatch(bool otaChannel, uint16_t handle, uint16_t se
         case kOpControlCloseWindows:
         case kOpControlOpenTrunk:
         case kOpControlSetStay:
-        case kOpControlCancel:
-        case kOpControlLockState:
         case kOpKeySetLegacy:
         case kOpKeySetDk:
-        case kOpKeySetFamily:
         case kOpKeyClear:
         case kOpBlePairStart:
         case kOpBlePairStop:
-        case kOpBleBondRemove:
         case kOpAutoSetConfig:
-        case kOpAutoReset:
           reason = "ota_busy";
           return BleProtocol::kBusy;
         default:
-          break;
-      }
+          break;      }
     }
   } else if (opcode < 0x0700 || opcode > 0x07FF) {
     reason = "wrong_channel";
@@ -598,23 +674,6 @@ void RemoteApiService::appendAutoConfig(TlvWriter& w, const AutoConfig& cfg)
   w.addU16(0x10, cfg.lock_step_ms);
 }
 
-void RemoteApiService::appendAutoStatus(TlvWriter& w, int64_t now)
-{
-  if (d_.proximity == nullptr) {
-    return;
-  }
-  w.addString(0x01, d_.proximity->zoneName());
-  w.addString(0x02, d_.proximity->stateName());
-  w.addString(0x03, d_.proximity->detail(now));
-  w.addI32(0x04, d_.proximity->cooldownSeconds(now));
-  w.addBool(0x05, d_.proximity->started());
-  w.addBool(0x06, d_.proximity->paused());
-  w.addBool(0x07, d_.proximity->stayActive(now));
-  w.addU32(0x08, d_.proximity->stayRemainingSec(now));
-  w.addU16(0x09, d_.proximity->stayMinutes());
-  w.addU32(0x0A, d_.proximity->droppedEvents());
-}
-
 void RemoteApiService::appendOtaInfo(TlvWriter& w)
 {
   if (d_.ota == nullptr) {
@@ -624,6 +683,16 @@ void RemoteApiService::appendOtaInfo(TlvWriter& w)
   w.addString(0x02, d_.ota->runningPartition());
   w.addU32(0x03, static_cast<uint32_t>(d_.ota->maxImageSize()));
   w.addBool(0x04, d_.ota->sha256Supported());
+  if (pendingOta_.active && !d_.ota->active()) {
+    w.addString(0x05, "pending");
+    w.addU32(0x06, 0);
+    w.addU32(0x07, pendingOta_.size);
+    w.addU32(0x08, 0);
+    w.addU32(0x09, 0);
+    w.addU16(0x0A, static_cast<uint16_t>(pendingOta_.chunkMax));
+    w.addU32(0x0B, OtaManager::kWindowBytes);
+    return;
+  }
   w.addString(0x05, d_.ota->stateName());
   w.addU32(0x06, d_.ota->sessionId());
   w.addU32(0x07, d_.ota->size());
@@ -886,29 +955,6 @@ uint8_t RemoteApiService::handleControl(uint16_t opcode, const TlvReader& tlv, T
       return BleProtocol::kOk;
     }
 
-    case kOpControlCancel: {
-      d_.control->cancel();
-      appendAccept(w, BYD_ACCEPT_ACCEPTED);
-      return BleProtocol::kOk;
-    }
-
-    case kOpControlLockState: {
-      uint32_t timeout = 0;
-      if (tlv.contains(0x01)) {
-        if (!tlv.readU32(0x01, &timeout)) {
-          reason = "invalid_timeout_ms";
-          return BleProtocol::kInvalidArg;
-        }
-        if (timeout != 0 && (timeout < 1000u || timeout > 15000u)) {
-          reason = "timeout_out_of_range";
-          return BleProtocol::kInvalidArg;
-        }
-      }
-      const BydAccept accept = d_.control->requestLockState(timeout);
-      appendAccept(w, accept);
-      return mapAcceptStatus(accept, reason);
-    }
-
     case kOpControlGetResult: {
       appendResult(w, d_.control->hasLastResult(), d_.control->lastResult());
       return BleProtocol::kOk;
@@ -929,10 +975,6 @@ uint8_t RemoteApiService::handleKey(uint16_t opcode, const TlvReader& tlv, TlvWr
   }
 
   switch (opcode) {
-    case kOpKeyGetStatus:
-      appendKeyStatus(w);
-      return BleProtocol::kOk;
-
     case kOpKeySetLegacy: {
       char mac[24] = {};
       char uid[16] = {};
@@ -1069,32 +1111,6 @@ uint8_t RemoteApiService::handleKey(uint16_t opcode, const TlvReader& tlv, TlvWr
       return BleProtocol::kOk;
     }
 
-    case kOpKeySetFamily: {
-      char family[16] = {};
-      if (!tlv.readString(0x01, family, sizeof(family))) {
-        reason = "invalid_family";
-        return BleProtocol::kInvalidArg;
-      }
-      BydKeyFamily fam = BYD_KEY_NONE;
-      if (StrUtil::equalsIgnoreCase(family, "auto")) {
-        fam = BYD_KEY_NONE;
-      } else if (StrUtil::equalsIgnoreCase(family, "legacy")) {
-        fam = BYD_KEY_LEGACY;
-      } else if (StrUtil::equalsIgnoreCase(family, "dk")) {
-        fam = BYD_KEY_DK;
-      } else {
-        reason = "invalid_family";
-        return BleProtocol::kInvalidArg;
-      }
-      if (!d_.keys->setFamily(fam)) {
-        reason = "nvs_write_failed";
-        return BleProtocol::kStorageError;
-      }
-      audit("key.set_family", handle, "ok");
-      appendKeyStatus(w);
-      return BleProtocol::kOk;
-    }
-
     case kOpKeyClear:
       d_.keys->clearKeys();
       audit("key.clear", handle, "ok");
@@ -1145,82 +1161,6 @@ uint8_t RemoteApiService::handleBle(uint16_t opcode, const TlvReader& tlv, TlvWr
       w.addString(0x01, d_.phone->pairModeName());
       w.addU8(0x02, static_cast<uint8_t>(d_.phone->bondCount()));
       return BleProtocol::kOk;
-
-    case kOpBleBondList: {
-      PhoneBond bonds[CONSOLE_PHONE_MAX_BONDS] = {};
-      const size_t count = d_.phone->copyBonds(bonds, CONSOLE_PHONE_MAX_BONDS);
-      w.addU8(0x01, static_cast<uint8_t>(count));
-      for (size_t i = 0; i < count && i < 3; ++i) {
-        uint8_t nested[128] = {};
-        TlvWriter nw(nested, sizeof(nested));
-        char masked[24] = {};
-        uint8_t macBytes[6] = {};
-        if (HexUtil::parseMac(bonds[i].addr, macBytes)) {
-          HexUtil::formatMacMasked(macBytes, masked, sizeof(masked));
-        } else {
-          copyText(masked, sizeof(masked), bonds[i].addr);
-        }
-        nw.addU16(0x01, bonds[i].bondId);
-        nw.addString(0x02, masked);
-        nw.addU8(0x03, bonds[i].addrType);
-        nw.addString(0x04, bonds[i].name);
-        nw.addU32(0x05, bonds[i].lastConnectedMs);
-        nw.addBool(0x06, bonds[i].connected);
-        nw.addBool(0x07, bonds[i].hidReady);
-        nw.addBool(0x08, bonds[i].appSession);
-        if (nw.ok()) {
-          w.addBytes(static_cast<uint8_t>(0x10u + static_cast<uint8_t>(i)), nested, nw.size());
-        }
-      }
-      return BleProtocol::kOk;
-    }
-
-    case kOpBleBondRemove: {
-      uint16_t bondId = 0;
-      if (!tlv.readU16(0x01, &bondId) || bondId == 0) {
-        reason = "invalid_bond_id";
-        return BleProtocol::kInvalidArg;
-      }
-      PhoneBond bonds[CONSOLE_PHONE_MAX_BONDS] = {};
-      const size_t count = d_.phone->copyBonds(bonds, CONSOLE_PHONE_MAX_BONDS);
-      bool found = false;
-      bool connected = false;
-      for (size_t i = 0; i < count; ++i) {
-        if (bonds[i].bondId == bondId) {
-          found = true;
-          connected = bonds[i].connected;
-          break;
-        }
-      }
-      if (!found) {
-        reason = "not_found";
-        return BleProtocol::kNotFound;
-      }
-      const char* why = nullptr;
-      if (!d_.phone->deleteBondById(bondId, connected, &why)) {
-        reason = why != nullptr ? why : "delete_failed";
-        if (strcmp(reason, "not_found") == 0) {
-          return BleProtocol::kNotFound;
-        }
-        if (strcmp(reason, "ota_busy") == 0 || strcmp(reason, "confirm_busy") == 0) {
-          return BleProtocol::kBusy;
-        }
-        if (strcmp(reason, "ble_not_started") == 0) {
-          return BleProtocol::kNotReady;
-        }
-        if (strcmp(reason, "delete_failed") == 0) {
-          return BleProtocol::kStorageError;
-        }
-        return BleProtocol::kInternal;
-      }
-      w.addBool(0x01, true);
-      w.addU16(0x02, bondId);
-      w.addU8(0x03, static_cast<uint8_t>(d_.phone->bondCount()));
-      w.addString(0x04, d_.phone->pairModeName());
-      w.addBool(0x05, connected);
-      audit("ble.bond_remove", handle, "ok");
-      return BleProtocol::kOk;
-    }
 
     default:
       reason = "unknown_opcode";
@@ -1292,27 +1232,6 @@ uint8_t RemoteApiService::handleAuto(uint16_t opcode, const TlvReader& tlv, TlvW
       appendAutoConfig(w, d_.proximity->config());
       return BleProtocol::kOk;
     }
-
-    case kOpAutoReset: {
-      const char* why = nullptr;
-      if (!d_.proximity->applyConfig(AutoConfigRepository::defaults(), &why)) {
-        reason = why != nullptr ? why : "auto_rejected";
-        if (strcmp(reason, "no_bonded_phone") == 0) {
-          return BleProtocol::kNotReady;
-        }
-        if (strcmp(reason, "nvs_write_failed") == 0) {
-          return BleProtocol::kStorageError;
-        }
-        return BleProtocol::kInvalidArg;
-      }
-      audit("auto.reset", handle, "ok");
-      appendAutoConfig(w, d_.proximity->config());
-      return BleProtocol::kOk;
-    }
-
-    case kOpAutoGetStatus:
-      appendAutoStatus(w, now);
-      return BleProtocol::kOk;
 
     default:
       reason = "unknown_opcode";
@@ -1403,18 +1322,61 @@ uint8_t RemoteApiService::handleOta(uint16_t opcode, const TlvReader& tlv, TlvWr
       if (chunkMax == 0) {
         chunkMax = 1;
       }
-      // OTA 优先于在途控车/靠近自动化：主动取消并推进一次状态机，
-      // 避免控车链路长时间等待车辆响应时永久阻断本地升级。
-      if (d_.control != nullptr && d_.control->busy()) {
+
+      // 已有排队请求：同连接幂等返回排队状态，其他连接拒绝
+      if (pendingOta_.active) {
+        if (pendingOta_.handle != handle || pendingOta_.size != size ||
+            memcmp(pendingOta_.sha256, sha, 32) != 0) {
+          reason = "ota_busy";
+          return BleProtocol::kBusy;
+        }
+        const int64_t remaining = pendingOta_.deadlineMs > now ? pendingOta_.deadlineMs - now : 0;
+        w.addU32(0x02, pendingOta_.size);
+        w.addU16(0x03, pendingOta_.chunkMax);
+        w.addU32(0x04, OtaManager::kWindowBytes);
+        w.addString(0x06, "pending");
+        w.addU32(0x08, static_cast<uint32_t>(remaining));
+        return BleProtocol::kOk;
+      }
+      if (d_.ota->active()) {
+        reason = "ota_busy";
+        return BleProtocol::kBusy;
+      }
+
+      bool controlBusy = d_.control != nullptr && d_.control->busy();
+      if (controlBusy) {
         d_.control->cancel();
         d_.control->poll();
+        controlBusy = d_.control->busy();
       }
-      const bool controlBusy = d_.control != nullptr && d_.control->busy();
       const bool pairBusy = d_.phone != nullptr && d_.phone->pairingWindowActive();
       const bool pairConfirm = d_.phone != nullptr && d_.phone->confirmationPending();
+      if (pairBusy || pairConfirm) {
+        reason = pairConfirm ? "confirm_busy" : "pair_busy";
+        return BleProtocol::kBusy;
+      }
+      if (controlBusy) {
+        // 控车取消仍需等待当前事务收尾：先排队，由主循环在控车空闲后自动启动
+        pendingOta_.active = true;
+        pendingOta_.handle = handle;
+        pendingOta_.size = size;
+        pendingOta_.chunkMax = chunkMax;
+        memcpy(pendingOta_.sha256, sha, 32);
+        pendingOta_.createdAtMs = now;
+        pendingOta_.deadlineMs = now + static_cast<int64_t>(CONSOLE_OTA_PENDING_TIMEOUT_MS);
+        d_.otaGatt->clearData();
+        syncOtaBusy();
+        audit("ota.start.queue", handle, "pending");
+        w.addU32(0x02, size);
+        w.addU16(0x03, chunkMax);
+        w.addU32(0x04, OtaManager::kWindowBytes);
+        w.addString(0x06, "pending");
+        w.addU32(0x08, static_cast<uint32_t>(CONSOLE_OTA_PENDING_TIMEOUT_MS));
+        return BleProtocol::kOk;
+      }
+
       const char* why = nullptr;
-      const uint8_t status =
-          d_.ota->start(handle, size, sha, chunkMax, now, controlBusy, pairBusy, pairConfirm, &why);
+      const uint8_t status = d_.ota->start(handle, size, sha, chunkMax, now, false, false, false, &why);
       syncOtaBusy();
       if (status != BleProtocol::kOk) {
         reason = why != nullptr ? why : "ota_start_failed";
@@ -1451,6 +1413,20 @@ uint8_t RemoteApiService::handleOta(uint16_t opcode, const TlvReader& tlv, TlvWr
     }
 
     case kOpOtaAbort: {
+      if (pendingOta_.active && (d_.ota == nullptr || !d_.ota->active())) {
+        if (pendingOta_.handle != handle) {
+          reason = "wrong_connection";
+          return BleProtocol::kUnauthorized;
+        }
+        const uint32_t size = pendingOta_.size;
+        clearPendingOta();
+        syncOtaBusy();
+        d_.otaGatt->clearData();
+        audit("ota.abort", handle, "pending_cancelled");
+        queueOtaEventWithReason(kOtaEventAborted, 0, size, "user_abort");
+        w.addString(0x01, "idle");
+        return BleProtocol::kOk;
+      }
       uint32_t sid = 0;
       if (tlv.contains(0x01) && !tlv.readU32(0x01, &sid)) {
         reason = "invalid_session_id";
@@ -1530,121 +1506,30 @@ void RemoteApiService::onControlEvent(const ControlEvent& event)
 
 void RemoteApiService::onPhoneEvent(const PhoneEvent& event)
 {
-  if (event.kind == PhoneEventKind::Linked && !event.ok) {
-    // 连接断开：清理订阅、分片重组与 OTA 会话
-    if (d_.appGatt != nullptr) {
-      d_.appGatt->onDisconnect(event.handle);
-    }
-    if (d_.otaGatt != nullptr) {
-      d_.otaGatt->onDisconnect(event.handle);
-      d_.otaGatt->clearData();
-    }
-    if (d_.ota != nullptr) {
-      d_.ota->onDisconnect(event.handle, static_cast<int64_t>(millis()));
-      syncOtaBusy();
-    }
-    if (reasmApp_.handle == event.handle) {
-      reasmApp_.reasm.reset();
-    }
-    if (reasmOta_.handle == event.handle) {
-      reasmOta_.reasm.reset();
-    }
-  }
-  if (d_.appGatt == nullptr) {
+  if (event.kind != PhoneEventKind::Linked || event.ok) {
     return;
   }
-
-  uint8_t buf[280] = {};
-  TlvWriter w(buf, sizeof(buf));
-  const char* kind = "unknown";
-  const char* state = "unknown";
-  switch (event.kind) {
-    case PhoneEventKind::Mode:
-      kind = "mode";
-      state = event.text;
-      w.addString(0x0A, event.text);
-      w.addU32(0x09, event.value);
-      break;
-    case PhoneEventKind::PairPrompt:
-      kind = "pair_prompt";
-      state = "confirm";
-      w.addU32(0x06, event.passkey);
-      w.addU16(0x07, event.timeoutSec);
-      w.addString(0x0C, "click_boot");
-      break;
-    case PhoneEventKind::PairResult:
-      kind = "pair_result";
-      state = event.ok ? "paired" : "failed";
-      w.addString(0x08, event.text);
-      w.addU32(0x09, event.value);
-      if (event.addr[0] != '\0') {
-        w.addString(0x05, event.addr);
-      }
-      break;
-    case PhoneEventKind::Linked:
-      kind = "linked";
-      state = event.ok ? "linked" : "unlinked";
-      w.addU32(0x0D, event.value);
-      if (event.addr[0] != '\0') {
-        w.addString(0x05, event.addr);
-      }
-      if (event.ok && d_.phone != nullptr) {
-        const uint16_t bondId = d_.phone->bondIdForAddr(event.addr);
-        if (bondId != 0) {
-          w.addU16(0x04, bondId);
-        }
-      }
-      break;
-    case PhoneEventKind::Auth: {
-      kind = "auth";
-      state = event.ok ? "auth_ok" : "auth_failed";
-      w.addU32(0x09, event.value);
-      if (event.addr[0] != '\0') {
-        w.addString(0x05, event.addr);
-      }
-      if (event.ok) {
-        if (event.aux != 0) {
-          w.addU16(0x04, static_cast<uint16_t>(event.aux));
-        }
-      } else {
-        w.addString(0x08, event.text);
-      }
-      break;
-    }
-    case PhoneEventKind::Hid:
-      kind = "hid";
-      state = event.ok ? "hid_ready" : "hid_lost";
-      if (event.value != 0) {
-        w.addU16(0x04, static_cast<uint16_t>(event.value));
-      }
-      if (event.addr[0] != '\0') {
-        w.addString(0x05, event.addr);
-      }
-      w.addBool(0x0B, event.ok);
-      break;
-    case PhoneEventKind::App:
-      kind = "app";
-      state = event.ok ? "app_open" : "app_closed";
-      if (event.value != 0) {
-        w.addU16(0x04, static_cast<uint16_t>(event.value));
-      }
-      if (event.addr[0] != '\0') {
-        w.addString(0x05, event.addr);
-      }
-      w.addBool(0x0B, event.hidReady);
-      break;
-    case PhoneEventKind::Error:
-    default:
-      kind = "error";
-      state = "error";
-      w.addString(0x08, event.text);
-      break;
+  // 连接断开：清理订阅、分片重组、排队请求与 OTA 会话
+  if (pendingOta_.active && pendingOta_.handle == event.handle) {
+    clearPendingOta();
+    syncOtaBusy();
   }
-  w.addString(0x01, kind);
-  w.addString(0x02, state);
-  w.addBool(0x03, event.ok);
-  if (w.ok()) {
-    d_.appGatt->queueEvent(kEventPhone, w.data(), w.size(), false);
+  if (d_.appGatt != nullptr) {
+    d_.appGatt->onDisconnect(event.handle);
+  }
+  if (d_.otaGatt != nullptr) {
+    d_.otaGatt->onDisconnect(event.handle);
+    d_.otaGatt->clearData();
+  }
+  if (d_.ota != nullptr) {
+    d_.ota->onDisconnect(event.handle, static_cast<int64_t>(millis()));
+    syncOtaBusy();
+  }
+  if (reasmApp_.handle == event.handle) {
+    reasmApp_.reasm.reset();
+  }
+  if (reasmOta_.handle == event.handle) {
+    reasmOta_.reasm.reset();
   }
 }
 
